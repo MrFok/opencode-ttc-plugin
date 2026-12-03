@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { gzipSync } from "node:zlib";
@@ -19,7 +19,7 @@ const DEFAULT_CONFIG = {
   enabled: true,
   apiKey: "",
   baseUrl: "https://api.thetokencompany.com",
-  model: "bear-1.2",
+  model: "bear-2.5",
   aggressiveness: 0.1,
   minChars: 400,
   timeoutMs: 2000,
@@ -83,9 +83,9 @@ function normalizeCompressionLevel(level) {
   return Object.prototype.hasOwnProperty.call(COMPRESSION_LEVELS, normalized) ? normalized : "";
 }
 
-function parseStringValue(rawValue, fallbackValue) {
-  const parsed = String(rawValue ?? "").trim();
-  return parsed ? parsed : fallbackValue;
+function parseModel(value, fallback = null) {
+  const model = typeof value === "string" ? value.trim() : "";
+  return model.length <= 120 && /^[A-Za-z0-9._:/-]+$/.test(model) ? model : fallback;
 }
 
 function summarizeUrlForLog(rawValue) {
@@ -177,14 +177,14 @@ function extractTokenSavings(payload) {
   if (!payload || typeof payload !== "object") return null;
 
   const inputTokens = toNumber(
-    payload.input_tokens ?? payload.inputTokens ?? payload.usage?.input_tokens ?? payload.usage?.inputTokens
+    payload.original_input_tokens ?? payload.input_tokens ?? payload.inputTokens
+      ?? payload.usage?.input_tokens ?? payload.usage?.inputTokens
   );
   const outputTokens = toNumber(
     payload.output_tokens ?? payload.outputTokens ?? payload.usage?.output_tokens ?? payload.usage?.outputTokens
   );
 
-  if (inputTokens === null || outputTokens === null) return null;
-  if (inputTokens < outputTokens) return null;
+  if (!Number.isSafeInteger(inputTokens) || inputTokens < 0 || !Number.isSafeInteger(outputTokens) || outputTokens < 0) return null;
   return inputTokens - outputTokens;
 }
 
@@ -351,7 +351,7 @@ function recordSkipReason(stats, reason) {
   stats.lastMessageSkipReasons[reason] = (stats.lastMessageSkipReasons[reason] ?? 0) + 1;
 }
 
-function recordProcessedPart(stats, { charsBefore, charsAfter, compressed, fallback, cacheHit, tokenSavingsExact }) {
+function recordProcessedPart(stats, { charsBefore, charsAfter, compressed, fallback, cacheHit, tokenSavingsExact, noReduction, latest = true }) {
   if (!stats) return;
 
   stats.processed += 1;
@@ -367,14 +367,15 @@ function recordProcessedPart(stats, { charsBefore, charsAfter, compressed, fallb
     stats.exactTokensSaved += tokenSavingsExact;
   }
 
-  stats.lastMessageCharsBefore += charsBefore;
-  stats.lastMessageCharsAfter += charsAfter;
-  stats.lastMessagePartsProcessed += 1;
-  stats.lastMessageTokensSaved += Number.isFinite(tokenSavingsExact) && tokenSavingsExact > 0
-    ? tokenSavingsExact
-    : estimateTokensFromChars(charsSaved);
-  if (compressed) stats.lastMessageCompressed = true;
-  if (fallback) stats.lastMessageFallback = true;
+  if (latest) {
+    stats.lastMessageCharsBefore += charsBefore;
+    stats.lastMessageCharsAfter += charsAfter;
+    stats.lastMessagePartsProcessed += 1;
+    stats.lastMessageTokensSaved += tokenSavingsExact ?? estimateTokensFromChars(charsSaved);
+    if (compressed) stats.lastMessageCompressed = true;
+    if (fallback) stats.lastMessageFallback = true;
+    if (noReduction) stats.lastMessageNoReduction = true;
+  }
 
   updateStatsVersion(stats);
 }
@@ -405,6 +406,7 @@ function buildSidebarState({ stats, config, sessionID, authSource = "unknown" })
     status,
     config: {
       enabled: Boolean(config.enabled),
+      settingsInvalid: Boolean(config.settingsInvalid),
       hasApiKey: Boolean(config.apiKey),
       authSource,
       model: config.model,
@@ -450,7 +452,7 @@ async function writeSidebarState({
 }) {
   if (!stats || !sessionID) return;
   const state = buildSidebarState({ stats, config, sessionID, authSource });
-  const tempPath = `${statePath}.${process.pid}.${Date.now()}.tmp`;
+  const tempPath = `${statePath}.${randomUUID()}.tmp`;
 
   try {
     await mkdirImpl(dirname(statePath), { recursive: true });
@@ -471,7 +473,7 @@ function buildTtcPluginConfig(env = process.env) {
     baseUrlRejected: baseUrlResolution.rejected,
     baseUrlRejectReason: baseUrlResolution.reason,
     baseUrlProvidedSummary: summarizeUrlForLog(env.TTC_BASE_URL),
-    model: String(env.TTC_MODEL ?? DEFAULT_CONFIG.model),
+    model: parseModel(env.TTC_MODEL, DEFAULT_CONFIG.model),
     aggressiveness: parseFloatValue(env.TTC_AGGRESSIVENESS, DEFAULT_CONFIG.aggressiveness),
     minChars: parseIntValue(env.TTC_MIN_CHARS, DEFAULT_CONFIG.minChars),
     timeoutMs: parseIntValue(env.TTC_TIMEOUT_MS, DEFAULT_CONFIG.timeoutMs),
@@ -512,18 +514,25 @@ function getSidebarStatePath(sessionID, env = process.env) {
   return join(getSidebarStateDir(env), `${sessionHash}.json`);
 }
 
-async function resolvePluginSettings({
+async function readPluginSettings({
   settingsFilePath = getPluginConfigPath(),
   readFileImpl = readFile
 } = {}) {
   try {
     const content = await readFileImpl(settingsFilePath, "utf8");
     const parsed = JSON.parse(content);
-    if (!parsed || typeof parsed !== "object") return {};
-    return parsed;
-  } catch {
-    return {};
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)
+        || (Object.hasOwn(parsed, "enabled") && parseBoolean(parsed.enabled, null) === null)) {
+      return { settings: {}, invalid: true };
+    }
+    return { settings: parsed, invalid: false };
+  } catch (error) {
+    return { settings: {}, invalid: error?.code !== "ENOENT" };
   }
+}
+
+async function resolvePluginSettings(options) {
+  return (await readPluginSettings(options)).settings;
 }
 
 async function resolveRuntimeConfig({
@@ -533,15 +542,17 @@ async function resolveRuntimeConfig({
   readFileImpl = readFile
 } = {}) {
   const config = buildTtcPluginConfig(env);
-  const pluginSettings = await resolvePluginSettings({
+  const { settings: pluginSettings, invalid } = await readPluginSettings({
     settingsFilePath,
     readFileImpl
   });
   const behaviorResolution = resolveBehaviorConfig({
     env,
-    settings: pluginSettings
+    settings: pluginSettings,
+    invalid
   });
   Object.assign(config, behaviorResolution.values);
+  config.settingsInvalid = invalid;
 
   const compressionResolution = resolveCompressionConfig({
     env,
@@ -645,7 +656,8 @@ function resolveValueWithSource({
 
 function resolveBehaviorConfig({
   env = process.env,
-  settings = {}
+  settings = {},
+  invalid = false
 } = {}) {
   const resolved = {
     enabled: resolveValueWithSource({
@@ -660,7 +672,7 @@ function resolveBehaviorConfig({
       envValue: env.TTC_MODEL,
       settingsValue: settings.model,
       defaultValue: DEFAULT_CONFIG.model,
-      parse: parseStringValue,
+      parse: parseModel,
       envKey: "TTC_MODEL",
       settingKey: "model"
     }),
@@ -754,6 +766,12 @@ function resolveBehaviorConfig({
     })
   };
 
+  if (invalid) {
+    resolved.enabled = { value: false, source: "invalid_config", sourceKey: "enabled" };
+  } else if (parseBoolean(settings.enabled, null) === false) {
+    resolved.enabled = { value: false, source: "plugin_config", sourceKey: "enabled" };
+  }
+
   const values = Object.fromEntries(
     Object.entries(resolved).map(([key, payload]) => [key, payload.value])
   );
@@ -768,10 +786,12 @@ async function resolveApiKeyFromAuthStore({
   providerID = AUTH_PROVIDER_ID,
   legacyProviderIDs = LEGACY_AUTH_PROVIDER_IDS,
   authFilePath = getAuthStorePath(),
-  readFileImpl = readFile
+  readFileImpl = readFile,
+  lstatImpl = readFileImpl === readFile ? lstat : undefined
 } = {}) {
   let parsed;
   try {
+    if (lstatImpl && !(await lstatImpl(authFilePath)).isFile()) return "";
     const content = await readFileImpl(authFilePath, "utf8");
     parsed = JSON.parse(content);
   } catch {
@@ -917,7 +937,7 @@ async function compressText(text, config, fetchImpl) {
       }
 
       const payloadOut = await response.json().catch(() => null);
-      if (!payloadOut || typeof payloadOut.output !== "string" || !payloadOut.output) {
+      if (typeof payloadOut?.output !== "string" || !payloadOut.output.trim()) {
         return {
           changed: false,
           text,
@@ -929,16 +949,14 @@ async function compressText(text, config, fetchImpl) {
       }
 
       const tokenSavingsExact = extractTokenSavings(payloadOut);
-
-      if (payloadOut.output.length >= text.length) {
+      if (payloadOut.output.length >= text.length || (tokenSavingsExact !== null && tokenSavingsExact <= 0)) {
         return {
           changed: false,
           text,
           reason: "no_size_reduction",
           fallback: false,
           attemptCount: attempt,
-          durationMs: Date.now() - startedAt,
-          tokenSavingsExact
+          durationMs: Date.now() - startedAt
         };
       }
 
@@ -1025,7 +1043,7 @@ async function transformMessagesWithTtc({
     return;
   }
 
-  const resetSessions = new Set();
+  const metricsBySession = new Map();
 
   for (const messageEntry of output.messages) {
     if (!messageEntry || !messageEntry.info || !Array.isArray(messageEntry.parts)) continue;
@@ -1037,10 +1055,11 @@ async function transformMessagesWithTtc({
       statePath,
       readFileImpl: readSidebarStateImpl
     });
-    if (stats && !resetSessions.has(sessionID)) {
-      resetSessions.add(sessionID);
+    if (!metricsBySession.has(sessionID)) {
+      metricsBySession.set(sessionID, { stats, statePath });
       resetLastMessageStats(stats);
     }
+    const latest = !latestUser || messageEntry === latestUser;
 
     for (const part of messageEntry.parts) {
       if (!isTextPart(part)) continue;
@@ -1057,7 +1076,7 @@ async function transformMessagesWithTtc({
           });
         }
         recordSkip(stats);
-        recordSkipReason(stats, skipReason);
+        if (latest) recordSkipReason(stats, skipReason);
         continue;
       }
 
@@ -1069,43 +1088,21 @@ async function transformMessagesWithTtc({
         config
       });
 
-      if (cache.has(key)) {
-        const cached = cache.get(key);
-        const originalChars = cached.originalChars ?? part.text.length;
-        part.text = cached.text;
-        await maybeShowActivationToast(client, config, stats);
-        recordProcessedPart(stats, {
-          charsBefore: originalChars,
-          charsAfter: cached.text.length,
-          compressed: cached.reason === "compressed",
-          fallback: false,
-          cacheHit: true,
-          tokenSavingsExact: cached.tokenSavingsExact ?? null
-        });
-        await logEvent(client, "info", "ttc.plugin.response", {
+      const text = part.text;
+      const originalChars = text.length;
+      let compression = cache.get(key);
+      const cacheHit = Boolean(compression);
+      if (!compression) {
+        compression = logEvent(client, "info", "ttc.plugin.request", {
           session_id: sessionID,
           message_id: messageEntry.info.id,
           part_id: part.id,
-          chars_before: originalChars,
-          chars_after: cached.text.length,
-          reduction_pct: cached.reductionPct,
-          reason_code: cached.reason,
-          cache_hit: true,
-          attempt_count: 0,
-          duration_ms: 0
-        });
-        continue;
+          chars_before: originalChars
+        }).then(() => compressText(text, config, fetchImpl));
+        setCached(cache, key, compression, config.cacheMaxEntries);
       }
-
-      await logEvent(client, "info", "ttc.plugin.request", {
-        session_id: sessionID,
-        message_id: messageEntry.info.id,
-        part_id: part.id,
-        chars_before: part.text.length
-      });
-
-      const originalChars = part.text.length;
-      const result = await compressText(part.text, config, fetchImpl);
+      const result = await compression;
+      if (result.fallback && cache.get(key) === compression) cache.delete(key);
       const reductionPct = originalChars > 0
         ? Number((((originalChars - result.text.length) / originalChars) * 100).toFixed(2))
         : 0;
@@ -1116,12 +1113,11 @@ async function transformMessagesWithTtc({
         charsAfter: result.text.length,
         compressed: result.changed,
         fallback: result.fallback,
-        cacheHit: false,
-        tokenSavingsExact: result.tokenSavingsExact ?? null
+        cacheHit,
+        tokenSavingsExact: result.tokenSavingsExact ?? null,
+        noReduction: result.reason === "no_size_reduction",
+        latest
       });
-      if (!result.fallback && !result.changed && result.reason === "no_size_reduction" && stats) {
-        stats.lastMessageNoReduction = true;
-      }
 
       await logEvent(client, result.fallback ? "warn" : "info", result.fallback ? "ttc.plugin.fallback" : "ttc.plugin.response", {
         session_id: sessionID,
@@ -1131,24 +1127,15 @@ async function transformMessagesWithTtc({
         chars_after: result.text.length,
         reduction_pct: reductionPct,
         reason_code: result.reason,
-        cache_hit: false,
-        attempt_count: result.attemptCount,
-        duration_ms: result.durationMs
+        cache_hit: cacheHit,
+        attempt_count: cacheHit ? 0 : result.attemptCount,
+        duration_ms: cacheHit ? 0 : result.durationMs
       });
-
-      if (result.changed || result.reason === "no_size_reduction") {
-        setCached(cache, key, {
-          text: result.text,
-          reason: result.reason,
-          originalChars,
-          reductionPct,
-          tokenSavingsExact: result.tokenSavingsExact ?? null
-        }, config.cacheMaxEntries);
-      }
-
       part.text = result.text;
     }
+  }
 
+  for (const [sessionID, { stats, statePath }] of metricsBySession) {
     await writeSidebarStateImpl({
       stats,
       config,
@@ -1255,8 +1242,11 @@ TtcMessageTransformPlugin._test = {
   AUTH_PROVIDER_ID,
   LEGACY_AUTH_PROVIDER_IDS,
   COMPRESSION_LEVELS,
+  normalizeCompressionLevel,
   buildTtcPluginConfig,
   getPluginConfigPath,
+  readPluginSettings,
+  parseModel,
   resolvePluginSettings,
   resolveRuntimeConfig,
   resolveCompressionConfig,

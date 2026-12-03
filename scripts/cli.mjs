@@ -7,8 +7,9 @@ import {
   mkdirSync,
   readFileSync,
   rmSync,
-  writeFileSync
+  constants
 } from "node:fs";
+import { access, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,58 +17,24 @@ import readline from "node:readline";
 import { Writable } from "node:stream";
 import {
   AUTH_PROVIDER_ID,
-  LEGACY_AUTH_PROVIDER_IDS,
   getAuthStorePath,
   hasAuthEntry,
   writeAuthEntry,
   removeAuthEntry
 } from "../lib/auth-store.js";
+import { KNOWN_MODELS } from "../lib/models.js";
+import { parseAggressiveness, parseNonNegativeInteger, resetSettingsFile, updateSettingsFile } from "../lib/settings-store.js";
+import {
+  getPluginConfigPath,
+  getSidebarStateDir,
+  normalizeCompressionLevel,
+  parseModel,
+  readPluginSettings,
+  resolveBehaviorConfig,
+  resolveCompressionConfig
+} from "../opencode-plugins/ttc-message-transform-core.js";
 
 const PLUGIN_FILENAME = "ttc-message-transform.js";
-const DEFAULT_AGGRESSIVENESS = 0.1;
-const KNOWN_MODELS = [
-  { id: "bear-2", description: "Most accurate compression. Recommended per TTC docs." },
-  { id: "bear-1.2", description: "Faster compression. Lower latency per request." }
-];
-const COMPRESSION_LEVELS = {
-  low: 0.05,
-  balanced: 0.1,
-  high: 0.2,
-  max: 0.3
-};
-
-const DEFAULT_BEHAVIOR_SETTINGS = {
-  enabled: true,
-  model: "bear-1.2",
-  minChars: 400,
-  timeoutMs: 2000,
-  maxRetries: 1,
-  retryBackoffMs: 100,
-  useGzip: true,
-  compressSystem: false,
-  compressHistory: false,
-  debug: false,
-  cacheMaxEntries: 1000,
-  toastOnActive: false,
-  toastOnIdleSummary: false
-};
-
-const BEHAVIOR_ENV_KEYS = {
-  enabled: "TTC_ENABLED",
-  model: "TTC_MODEL",
-  minChars: "TTC_MIN_CHARS",
-  timeoutMs: "TTC_TIMEOUT_MS",
-  maxRetries: "TTC_MAX_RETRIES",
-  retryBackoffMs: "TTC_RETRY_BACKOFF_MS",
-  useGzip: "TTC_USE_GZIP",
-  compressSystem: "TTC_COMPRESS_SYSTEM",
-  compressHistory: "TTC_COMPRESS_HISTORY",
-  debug: "TTC_DEBUG",
-  cacheMaxEntries: "TTC_CACHE_MAX_ENTRIES",
-  toastOnActive: "TTC_TOAST_ON_ACTIVE",
-  toastOnIdleSummary: "TTC_TOAST_ON_IDLE_SUMMARY"
-};
-
 const currentFile = fileURLToPath(import.meta.url);
 const repoRoot = resolve(dirname(currentFile), "..");
 const sourcePluginPath = resolve(repoRoot, "opencode-plugins", PLUGIN_FILENAME);
@@ -75,18 +42,6 @@ const packageJsonPath = resolve(repoRoot, "package.json");
 const tuiEntrypointPath = resolve(repoRoot, "tui", "index.tsx");
 const pluginsDir = resolve(homedir(), ".config", "opencode", "plugins");
 const installedPluginPath = resolve(pluginsDir, PLUGIN_FILENAME);
-
-function getPluginConfigPath() {
-  const xdgConfigHome = String(process.env.XDG_CONFIG_HOME ?? "").trim();
-  const configHome = xdgConfigHome || resolve(homedir(), ".config");
-  return resolve(configHome, "opencode", "ttc-plugin.json");
-}
-
-function getSidebarStateDir() {
-  const xdgStateHome = String(process.env.XDG_STATE_HOME ?? "").trim();
-  const stateHome = xdgStateHome || resolve(homedir(), ".local", "state");
-  return resolve(stateHome, "opencode", "ttc-plugin");
-}
 
 function readPackageJson() {
   try {
@@ -103,22 +58,18 @@ function hasPluginTarget(packageJson, target) {
   });
 }
 
-function checkStateDirWritable() {
-  const stateDir = getSidebarStateDir();
-  const status = existsSync(stateDir) ? "exists" : "created at runtime";
-  return { ok: true, path: `${stateDir} (${status})` };
-}
-
-function normalizeCompressionLevel(level) {
-  const normalized = String(level ?? "").trim().toLowerCase();
-  return Object.prototype.hasOwnProperty.call(COMPRESSION_LEVELS, normalized) ? normalized : "";
-}
-
-function parseAggressiveness(value) {
-  const parsed = Number.parseFloat(String(value ?? ""));
-  if (!Number.isFinite(parsed)) return null;
-  if (parsed < 0 || parsed > 1) return null;
-  return parsed;
+async function checkStateDirWritable() {
+  const path = getSidebarStateDir();
+  for (let current = resolve(path); ; current = dirname(current)) {
+    try {
+      if (!(await stat(current)).isDirectory()) break;
+      await access(current, constants.W_OK | constants.X_OK);
+      return { ok: true, path };
+    } catch (error) {
+      if (error?.code !== "ENOENT" || current === dirname(current)) break;
+    }
+  }
+  return { ok: false, path: `${path} (blocked or unwritable)` };
 }
 
 function parseBoolean(value) {
@@ -128,152 +79,8 @@ function parseBoolean(value) {
   return null;
 }
 
-function parseInteger(value) {
-  const parsed = Number.parseInt(String(value ?? ""), 10);
-  return Number.isInteger(parsed) ? parsed : null;
-}
-
-function hasEnvValue(rawValue) {
-  if (rawValue === undefined || rawValue === null) return false;
-  return String(rawValue).trim() !== "";
-}
-
-function readPluginSettings() {
-  const configPath = getPluginConfigPath();
-  if (!existsSync(configPath)) {
-    return { path: configPath, settings: {} };
-  }
-
-  try {
-    const parsed = JSON.parse(readFileSync(configPath, "utf8"));
-    if (!parsed || typeof parsed !== "object") {
-      return { path: configPath, settings: {} };
-    }
-    return { path: configPath, settings: parsed };
-  } catch {
-    return { path: configPath, settings: {} };
-  }
-}
-
-function writePluginSettings(settings) {
-  const configPath = getPluginConfigPath();
-  mkdirSync(dirname(configPath), { recursive: true });
-  writeFileSync(configPath, `${JSON.stringify(settings, null, 2)}\n`, "utf8");
-  return configPath;
-}
-
-function resolveCompressionFromSources(settings) {
-  if (hasEnvValue(process.env.TTC_AGGRESSIVENESS)) {
-    const envAgg = parseAggressiveness(process.env.TTC_AGGRESSIVENESS);
-    return {
-      aggressiveness: envAgg ?? DEFAULT_AGGRESSIVENESS,
-      source: "env",
-      level: ""
-    };
-  }
-
-  const fileAgg = parseAggressiveness(settings?.aggressiveness);
-  if (fileAgg !== null) {
-    return {
-      aggressiveness: fileAgg,
-      source: "plugin-config",
-      level: ""
-    };
-  }
-
-  const fileLevel = normalizeCompressionLevel(settings?.compressionLevel);
-  if (fileLevel) {
-    return {
-      aggressiveness: COMPRESSION_LEVELS[fileLevel],
-      source: "plugin-config",
-      level: fileLevel
-    };
-  }
-
-  return {
-    aggressiveness: DEFAULT_AGGRESSIVENESS,
-    source: "default",
-    level: "balanced"
-  };
-}
-
-function resolveBehaviorFromSources(settings) {
-  const parseBySetting = {
-    enabled: parseBoolean,
-    model: (value) => {
-      const parsed = String(value ?? "").trim();
-      return parsed || null;
-    },
-    minChars: parseInteger,
-    timeoutMs: parseInteger,
-    maxRetries: parseInteger,
-    retryBackoffMs: parseInteger,
-    useGzip: parseBoolean,
-    compressSystem: parseBoolean,
-    compressHistory: parseBoolean,
-    debug: parseBoolean,
-    cacheMaxEntries: parseInteger,
-    toastOnActive: parseBoolean,
-    toastOnIdleSummary: parseBoolean
-  };
-
-  const resolved = {};
-  for (const [settingKey, defaultValue] of Object.entries(DEFAULT_BEHAVIOR_SETTINGS)) {
-    const envKey = BEHAVIOR_ENV_KEYS[settingKey];
-    const envRawValue = process.env[envKey];
-    const parse = parseBySetting[settingKey];
-
-    if (hasEnvValue(envRawValue)) {
-      const parsed = parse(envRawValue);
-      resolved[settingKey] = {
-        value: parsed === null ? defaultValue : parsed,
-        source: "env"
-      };
-      continue;
-    }
-
-    const settingRawValue = settings?.[settingKey];
-    if (settingRawValue !== undefined && settingRawValue !== null && String(settingRawValue).trim() !== "") {
-      const parsed = parse(settingRawValue);
-      resolved[settingKey] = {
-        value: parsed === null ? defaultValue : parsed,
-        source: "plugin-config"
-      };
-      continue;
-    }
-
-    resolved[settingKey] = {
-      value: defaultValue,
-      source: "default"
-    };
-  }
-
-  return resolved;
-}
-
-function hasAuthStoreKey() {
-  const authPath = getAuthStorePath();
-  const entry = hasAuthEntrySync(authPath);
-  return { hasKey: Boolean(entry), path: authPath, providerID: entry?.providerID ?? null };
-}
-
-function hasAuthEntrySync(authPath) {
-  try {
-    const raw = readFileSync(authPath, "utf8");
-    const trimmed = String(raw ?? "").trim();
-    if (!trimmed) return null;
-    const parsed = JSON.parse(trimmed);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-    for (const candidateID of [AUTH_PROVIDER_ID, ...LEGACY_AUTH_PROVIDER_IDS]) {
-      const auth = parsed[candidateID];
-      if (auth && auth.type === "api" && String(auth.key ?? "").trim()) {
-        return { providerID: candidateID, key: String(auth.key).trim() };
-      }
-    }
-    return null;
-  } catch {
-    return null;
-  }
+function formatSource(source) {
+  return source.replaceAll("_", "-");
 }
 
 function printUsage() {
@@ -320,6 +127,7 @@ function promptSecret(query) {
       finish(String(answer ?? "").replace(/\r?\n$/, ""));
     });
     rl.on("SIGINT", () => finish(""));
+    rl.on("close", () => finish(""));
   });
 }
 
@@ -390,9 +198,7 @@ async function logoutCommand() {
   console.log(`Removed TTC auth entries at ${result.authFilePath}`);
 }
 
-function detectCommand(argv, scriptName) {
-  const explicit = argv[2];
-  if (explicit) return explicit;
+function commandAlias(scriptName) {
   if (scriptName.endsWith("-install")) return "install";
   if (scriptName.endsWith("-doctor")) return "doctor";
   if (scriptName.endsWith("-uninstall")) return "uninstall";
@@ -411,34 +217,45 @@ function install() {
   console.log(`Installed ${PLUGIN_FILENAME} to ${installedPluginPath}`);
 }
 
-function doctor(options = { verbose: false }) {
-  const authStore = hasAuthStoreKey();
-  const { path: configPath, settings } = readPluginSettings();
+async function doctor(options = { verbose: false }) {
+  const authFilePath = getAuthStorePath();
+  const authStore = await hasAuthEntry({ authFilePath, env: {} });
+  const configPath = getPluginConfigPath();
+  const { settings, invalid } = await readPluginSettings();
   const packageJson = readPackageJson();
-  const stateDir = checkStateDirWritable();
-  const compression = resolveCompressionFromSources(settings);
-  const behavior = resolveBehaviorFromSources(settings);
-  const envHasKey = Boolean(process.env.TTC_API_KEY);
+  const stateDir = await checkStateDirWritable();
+  const compression = resolveCompressionConfig({ settings });
+  const behavior = resolveBehaviorConfig({ settings, invalid });
+  const envHasKey = Boolean(process.env.TTC_API_KEY?.trim());
   const authSource = envHasKey ? "env" : authStore.hasKey ? "auth-store" : "missing";
   const hasUsableAuth = authSource !== "missing";
   const checks = [
     { label: "source plugin", ok: existsSync(sourcePluginPath), value: sourcePluginPath },
+    {
+      label: "package server entrypoint",
+      ok: typeof packageJson.exports?.["./server"] === "string" && existsSync(resolve(repoRoot, packageJson.exports["./server"])),
+      value: packageJson.exports?.["./server"] ?? "missing"
+    },
     { label: "TUI entrypoint", ok: existsSync(tuiEntrypointPath), value: tuiEntrypointPath },
     {
       label: "OpenCode plugin targets",
       ok: hasPluginTarget(packageJson, "server") && hasPluginTarget(packageJson, "tui"),
       value: JSON.stringify(packageJson["oc-plugin"] ?? [])
     },
-    { label: "plugins dir", ok: existsSync(pluginsDir), value: pluginsDir },
-    { label: "installed plugin", ok: existsSync(installedPluginPath), value: installedPluginPath },
+    {
+      label: "legacy standalone plugin (optional)",
+      ok: true,
+      value: existsSync(installedPluginPath) ? installedPluginPath : "absent"
+    },
     { label: "sidebar state dir", ok: stateDir.ok, value: stateDir.path },
+    { label: "settings", ok: !invalid, value: invalid ? `${configPath} (invalid, compression disabled)` : configPath },
     { label: "TTC_API_KEY env (optional override)", ok: true, value: envHasKey ? "set" : "missing" },
     {
       label: `auth store (${AUTH_PROVIDER_ID})`,
       ok: true,
       value: authStore.hasKey
-        ? `set under '${authStore.providerID}' (${authStore.path})`
-        : `missing (${authStore.path})`
+        ? `set under '${authStore.providerID}' (${authFilePath})`
+        : `missing (${authFilePath})`
     },
     {
       label: "known TTC models",
@@ -449,17 +266,17 @@ function doctor(options = { verbose: false }) {
     {
       label: "effective aggressiveness",
       ok: true,
-      value: `${compression.aggressiveness} (${compression.source}${compression.level ? `:${compression.level}` : ""})`
+      value: `${compression.aggressiveness} (${formatSource(compression.source)}${compression.level ? `:${compression.level}` : ""})`
     },
     {
       label: "effective min chars",
       ok: true,
-      value: `${behavior.minChars.value} (${behavior.minChars.source})`
+      value: `${behavior.values.minChars} (${formatSource(behavior.sources.minChars)})`
     },
     {
       label: "effective timeout ms",
       ok: true,
-      value: `${behavior.timeoutMs.value} (${behavior.timeoutMs.source})`
+      value: `${behavior.values.timeoutMs} (${formatSource(behavior.sources.timeoutMs)})`
     }
   ];
 
@@ -477,138 +294,94 @@ function doctor(options = { verbose: false }) {
   if (options.verbose) {
     console.log(`[INFO] plugin config path: ${configPath}`);
     console.log(`[INFO] plugin config keys: ${Object.keys(settings).sort().join(",") || "none"}`);
-    console.log(`[INFO] resolution order: env -> plugin-config -> default`);
-    for (const key of Object.keys(DEFAULT_BEHAVIOR_SETTINGS)) {
-      const entry = behavior[key];
-      console.log(`[INFO] effective ${key}: ${entry.value} (${entry.source})`);
+    console.log("[INFO] compression is disabled if either config or TTC_ENABLED disables it");
+    for (const [key, value] of Object.entries(behavior.values)) {
+      console.log(`[INFO] effective ${key}: ${value} (${formatSource(behavior.sources[key])})`);
     }
   }
 }
 
-function configGet() {
-  const { path: configPath, settings } = readPluginSettings();
-  const compression = resolveCompressionFromSources(settings);
-  const behavior = resolveBehaviorFromSources(settings);
+async function configGet() {
+  const configPath = getPluginConfigPath();
+  const { settings, invalid } = await readPluginSettings();
+  const compression = resolveCompressionConfig({ settings });
+  const behavior = resolveBehaviorConfig({ settings, invalid });
   console.log(`Config path: ${configPath}`);
-  console.log(JSON.stringify(settings, null, 2));
-  console.log(`Effective aggressiveness: ${compression.aggressiveness} (${compression.source}${compression.level ? `:${compression.level}` : ""})`);
-  for (const key of Object.keys(DEFAULT_BEHAVIOR_SETTINGS)) {
-    const entry = behavior[key];
-    console.log(`Effective ${key}: ${entry.value} (${entry.source})`);
-  }
-}
-
-function configSetLevel(level) {
-  const normalizedLevel = normalizeCompressionLevel(level);
-  if (!normalizedLevel) {
-    console.error("Invalid compression level. Use one of: low, balanced, high, max");
+  if (invalid) {
+    console.error("TTC settings are invalid. Compression is disabled until the file is repaired or reset.");
     process.exitCode = 1;
-    return;
+  } else {
+    console.log(JSON.stringify(settings, null, 2));
   }
-
-  const { settings } = readPluginSettings();
-  delete settings.aggressiveness;
-  settings.compressionLevel = normalizedLevel;
-  const configPath = writePluginSettings(settings);
-  console.log(`Saved compressionLevel=${normalizedLevel} at ${configPath}`);
-}
-
-function configSetAggressiveness(value) {
-  const parsed = parseAggressiveness(value);
-  if (parsed === null) {
-    console.error("Invalid aggressiveness. Use a number from 0 to 1 (eg. 0.1)");
-    process.exitCode = 1;
-    return;
+  console.log(`Effective aggressiveness: ${compression.aggressiveness} (${formatSource(compression.source)}${compression.level ? `:${compression.level}` : ""})`);
+  for (const [key, value] of Object.entries(behavior.values)) {
+    console.log(`Effective ${key}: ${value} (${formatSource(behavior.sources[key])})`);
   }
-
-  const { settings } = readPluginSettings();
-  delete settings.compressionLevel;
-  settings.aggressiveness = parsed;
-  const configPath = writePluginSettings(settings);
-  console.log(`Saved aggressiveness=${parsed} at ${configPath}`);
 }
 
 const CONFIG_SETTERS = {
   enabled: { settingKey: "enabled", parse: parseBoolean, usage: "true|false" },
-  model: {
-    settingKey: "model",
-    parse: (value) => {
-      const parsed = String(value ?? "").trim();
-      return parsed || null;
-    },
-    usage: "<model-id>"
-  },
-  "min-chars": { settingKey: "minChars", parse: parseInteger, usage: "<int>" },
-  "timeout-ms": { settingKey: "timeoutMs", parse: parseInteger, usage: "<int>" },
-  "max-retries": { settingKey: "maxRetries", parse: parseInteger, usage: "<int>" },
-  "retry-backoff-ms": { settingKey: "retryBackoffMs", parse: parseInteger, usage: "<int>" },
+  level: { settingKey: "compressionLevel", parse: (value) => normalizeCompressionLevel(value) || null, usage: "low|balanced|high|max" },
+  aggressiveness: { settingKey: "aggressiveness", parse: parseAggressiveness, usage: "0..1" },
+  model: { settingKey: "model", parse: parseModel, usage: "<model-id>" },
+  "min-chars": { settingKey: "minChars", parse: parseNonNegativeInteger, usage: "<int>" },
+  "timeout-ms": { settingKey: "timeoutMs", parse: parseNonNegativeInteger, usage: "<int>" },
+  "max-retries": { settingKey: "maxRetries", parse: parseNonNegativeInteger, usage: "<int>" },
+  "retry-backoff-ms": { settingKey: "retryBackoffMs", parse: parseNonNegativeInteger, usage: "<int>" },
   "use-gzip": { settingKey: "useGzip", parse: parseBoolean, usage: "true|false" },
   "compress-system": { settingKey: "compressSystem", parse: parseBoolean, usage: "true|false" },
   "compress-history": { settingKey: "compressHistory", parse: parseBoolean, usage: "true|false" },
   debug: { settingKey: "debug", parse: parseBoolean, usage: "true|false" },
-  "cache-max-entries": { settingKey: "cacheMaxEntries", parse: parseInteger, usage: "<int>" },
+  "cache-max-entries": { settingKey: "cacheMaxEntries", parse: parseNonNegativeInteger, usage: "<int>" },
   "toast-on-active": { settingKey: "toastOnActive", parse: parseBoolean, usage: "true|false" },
   "toast-on-idle-summary": { settingKey: "toastOnIdleSummary", parse: parseBoolean, usage: "true|false" }
 };
 
-function configSetBehaviorSetting(key, value) {
-  const descriptor = CONFIG_SETTERS[key];
-  if (!descriptor) {
-    return false;
-  }
-
-  const parsed = descriptor.parse(value);
-  if (parsed === null) {
-    console.error(`Invalid value for ${key}. Expected ${descriptor.usage}`);
+async function configSet(key, value) {
+  if (!Object.hasOwn(CONFIG_SETTERS, key)) {
+    console.error(`Invalid config set usage. Supported settings: ${Object.keys(CONFIG_SETTERS).join(", ")}`);
     process.exitCode = 1;
-    return true;
+    return;
   }
 
-  const { settings } = readPluginSettings();
-  settings[descriptor.settingKey] = parsed;
-  const configPath = writePluginSettings(settings);
-  console.log(`Saved ${descriptor.settingKey}=${parsed} at ${configPath}`);
-  return true;
+  const { settingKey, parse, usage } = CONFIG_SETTERS[key];
+  const parsed = parse(value);
+  if (parsed === null) {
+    console.error(`Invalid value for ${key}. Expected ${usage}`);
+    process.exitCode = 1;
+    return;
+  }
+
+  const configPath = getPluginConfigPath();
+  const result = await updateSettingsFile((settings) => {
+    if (key === "level") delete settings.aggressiveness;
+    if (key === "aggressiveness") delete settings.compressionLevel;
+    settings[settingKey] = parsed;
+    return { ok: true, settings };
+  }, { configPath });
+  if (!result.ok) {
+    console.error(result.message);
+    process.exitCode = 1;
+    return;
+  }
+  console.log(`Saved ${settingKey}=${parsed} at ${configPath}`);
 }
 
-function configReset() {
+async function configReset() {
   const configPath = getPluginConfigPath();
   if (!existsSync(configPath)) {
     console.log(`Nothing to reset at ${configPath}`);
     return;
   }
-  rmSync(configPath);
+  await resetSettingsFile({ configPath });
   console.log(`Removed ${configPath}`);
 }
 
-function configCommand(args) {
-  const subcommand = args[0] ?? "";
-  if (subcommand === "get") {
-    configGet();
-    return;
-  }
-
-  if (subcommand === "set") {
-    const key = args[1] ?? "";
-    const value = args[2] ?? "";
-    if (key === "level") {
-      configSetLevel(value);
-      return;
-    }
-    if (key === "aggressiveness") {
-      configSetAggressiveness(value);
-      return;
-    }
-    if (configSetBehaviorSetting(key, value)) return;
-    console.error(`Invalid config set usage. Supported settings: ${Object.keys(CONFIG_SETTERS).join(", ")}`);
-    return;
-  }
-
-  if (subcommand === "reset") {
-    configReset();
-    return;
-  }
-
+async function configCommand(args) {
+  const subcommand = args[0];
+  if (subcommand === "get") return configGet();
+  if (subcommand === "set") return configSet(args[1] ?? "", args[2] ?? "");
+  if (subcommand === "reset") return configReset();
   console.error("Invalid config command. Use: get, set, or reset");
   process.exitCode = 1;
 }
@@ -625,8 +398,9 @@ function uninstall() {
 
 async function main() {
   const scriptName = basename(process.argv[1] ?? "");
-  const command = detectCommand(process.argv, scriptName);
-  const args = process.argv.slice(3);
+  const alias = commandAlias(scriptName);
+  const command = alias || process.argv[2];
+  const args = process.argv.slice(alias && process.argv[2] !== alias ? 2 : 3);
 
   if (command === "install") {
     install();
@@ -634,7 +408,7 @@ async function main() {
   }
 
   if (command === "doctor") {
-    doctor({ verbose: process.argv.includes("--verbose") });
+    await doctor({ verbose: process.argv.includes("--verbose") });
     return;
   }
 
@@ -644,7 +418,7 @@ async function main() {
   }
 
   if (command === "config") {
-    configCommand(args);
+    await configCommand(args);
     return;
   }
 
@@ -662,4 +436,7 @@ async function main() {
   process.exitCode = 1;
 }
 
-main();
+main().catch((error) => {
+  console.error(error.message);
+  process.exitCode = 1;
+});

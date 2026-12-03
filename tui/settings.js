@@ -1,6 +1,3 @@
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
-import { dirname, join } from "node:path";
 import {
   AUTH_PROVIDER_ID,
   LEGACY_AUTH_PROVIDER_IDS,
@@ -9,6 +6,17 @@ import {
   writeAuthEntry,
   removeAuthEntry
 } from "../lib/auth-store.js";
+import { KNOWN_MODELS } from "../lib/models.js";
+import { parseAggressiveness, parseNonNegativeInteger as parseMinChars, resetSettingsFile, updateSettingsFile } from "../lib/settings-store.js";
+import {
+  COMPRESSION_LEVELS,
+  getPluginConfigPath as getTtcSettingsConfigPath,
+  normalizeCompressionLevel,
+  parseModel,
+  readPluginSettings,
+  resolveBehaviorConfig,
+  resolveCompressionConfig
+} from "../opencode-plugins/ttc-message-transform-core.js";
 
 export const TTC_SETTINGS_COMMAND_VALUE = "ttc.settings";
 export const TTC_SETTINGS_COMMAND_TITLE = "Token Compression: Settings";
@@ -17,124 +25,40 @@ export const TTC_LOGIN_COMMAND_TITLE = "Token Compression: Login";
 export const TTC_LOGOUT_COMMAND_VALUE = "ttc.logout";
 export const TTC_LOGOUT_COMMAND_TITLE = "Token Compression: Logout";
 
-export const COMPRESSION_LEVELS = {
-  low: 0.05,
-  balanced: 0.1,
-  high: 0.2,
-  max: 0.3
-};
-
-export { AUTH_PROVIDER_ID, LEGACY_AUTH_PROVIDER_IDS };
-
-export const KNOWN_MODELS = [
-  { id: "bear-2", label: "bear-2 (Recommended)", description: "Most accurate compression. Best quality preservation." },
-  { id: "bear-1.2", label: "bear-1.2", description: "Faster compression. Lower latency per request." }
-];
-
-const DEFAULT_SETTINGS = {
-  enabled: true,
-  compressionLevel: "balanced",
-  aggressiveness: 0.1,
-  minChars: 400,
-  model: "bear-1.2"
-};
-
-function hasOwn(object, key) {
-  return Object.prototype.hasOwnProperty.call(object, key);
-}
-
-export function getTtcSettingsConfigPath(env = process.env) {
-  const xdgConfigHome = String(env.XDG_CONFIG_HOME ?? "").trim();
-  const configHome = xdgConfigHome || join(homedir(), ".config");
-  return join(configHome, "opencode", "ttc-plugin.json");
-}
-
 export {
-  getAuthStorePath,
-  hasAuthEntry as hasTtcAuthKey,
-  writeAuthEntry,
-  removeAuthEntry
+  AUTH_PROVIDER_ID, LEGACY_AUTH_PROVIDER_IDS, KNOWN_MODELS, COMPRESSION_LEVELS,
+  getTtcSettingsConfigPath, getAuthStorePath, hasAuthEntry as hasTtcAuthKey, writeAuthEntry, removeAuthEntry,
+  normalizeCompressionLevel, parseAggressiveness, parseMinChars, parseModel
 };
 
-export async function readTtcSettings({
-  configPath = getTtcSettingsConfigPath(),
-  readFileImpl = readFile
-} = {}) {
-  try {
-    const content = await readFileImpl(configPath, "utf8");
-    const parsed = JSON.parse(content);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    return parsed;
-  } catch {
-    return {};
-  }
+export async function readTtcSettings({ configPath, readFileImpl } = {}) {
+  return (await readPluginSettings({ settingsFilePath: configPath, readFileImpl })).settings;
 }
 
-export async function writeTtcSettings(settings, {
-  configPath = getTtcSettingsConfigPath(),
-  mkdirImpl = mkdir,
-  writeFileImpl = writeFile
-} = {}) {
-  await mkdirImpl(dirname(configPath), { recursive: true });
-  await writeFileImpl(configPath, `${JSON.stringify(settings, null, 2)}\n`, "utf8");
-  return configPath;
+export async function writeTtcSettings(settings, options = {}) {
+  const result = await updateSettingsFile(() => ({ ok: true, settings }), options);
+  if (!result.ok) throw new Error(result.message);
+  return options.configPath ?? getTtcSettingsConfigPath();
 }
 
-export async function resetTtcSettings({
-  configPath = getTtcSettingsConfigPath(),
-  rmImpl = rm
-} = {}) {
-  await rmImpl(configPath, { force: true });
-  return configPath;
-}
+export const resetTtcSettings = resetSettingsFile;
 
-export function normalizeCompressionLevel(value) {
-  const normalized = String(value ?? "").trim().toLowerCase();
-  return hasOwn(COMPRESSION_LEVELS, normalized) ? normalized : "";
-}
-
-export function parseAggressiveness(value) {
-  const parsed = Number.parseFloat(String(value ?? ""));
-  if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1) return null;
-  return parsed;
-}
-
-export function parseMinChars(value) {
-  const raw = String(value ?? "").trim();
-  if (!/^\d+$/.test(raw)) return null;
-  const parsed = Number.parseInt(raw, 10);
-  return Number.isSafeInteger(parsed) ? parsed : null;
-}
-
-export function parseModel(value) {
-  const parsed = String(value ?? "").trim();
-  if (!parsed || parsed.length > 120) return null;
-  if (!/^[A-Za-z0-9._:/-]+$/.test(parsed)) return null;
-  return parsed;
-}
-
-export function buildSettingsView(settings = {}) {
-  const level = normalizeCompressionLevel(settings.compressionLevel);
-  const aggressiveness = parseAggressiveness(settings.aggressiveness);
-  const minChars = parseMinChars(settings.minChars);
-  const model = parseModel(settings.model);
-
+export function buildSettingsView(settings = {}, env = {}) {
+  const { values } = resolveBehaviorConfig({ settings, env });
+  const { level, aggressiveness } = resolveCompressionConfig({ settings, env });
   return {
-    enabled: typeof settings.enabled === "boolean" ? settings.enabled : DEFAULT_SETTINGS.enabled,
-    compressionLevel: level || (aggressiveness === null ? DEFAULT_SETTINGS.compressionLevel : "custom"),
-    aggressiveness: aggressiveness ?? (level ? COMPRESSION_LEVELS[level] : DEFAULT_SETTINGS.aggressiveness),
-    minChars: minChars ?? DEFAULT_SETTINGS.minChars,
-    model: model ?? DEFAULT_SETTINGS.model
+    enabled: values.enabled,
+    compressionLevel: level || "custom",
+    aggressiveness,
+    minChars: values.minChars,
+    model: values.model
   };
 }
 
-export async function updateTtcSetting(action, value, options = {}) {
-  const settings = await readTtcSettings(options);
-
+function applySetting(settings, action, value) {
   if (action === "toggle-enabled") {
-    settings.enabled = !Boolean(buildSettingsView(settings).enabled);
-    await writeTtcSettings(settings, options);
-    return { ok: true, settings, message: `Token compression ${settings.enabled ? "enabled" : "disabled"}.` };
+    settings.enabled = typeof value === "boolean" ? value : !buildSettingsView(settings).enabled;
+    return { ok: true, settings, message: settings.enabled ? "Compression enabled in settings." : "Token compression disabled." };
   }
 
   if (action === "set-level") {
@@ -142,7 +66,6 @@ export async function updateTtcSetting(action, value, options = {}) {
     if (!level) return { ok: false, message: "Invalid compression level. Use low, balanced, high, or max." };
     delete settings.aggressiveness;
     settings.compressionLevel = level;
-    await writeTtcSettings(settings, options);
     return { ok: true, settings, message: `Compression level set to ${level}.` };
   }
 
@@ -151,7 +74,6 @@ export async function updateTtcSetting(action, value, options = {}) {
     if (aggressiveness === null) return { ok: false, message: "Invalid aggressiveness. Use a number from 0 to 1." };
     delete settings.compressionLevel;
     settings.aggressiveness = aggressiveness;
-    await writeTtcSettings(settings, options);
     return { ok: true, settings, message: `Aggressiveness set to ${aggressiveness}.` };
   }
 
@@ -159,7 +81,6 @@ export async function updateTtcSetting(action, value, options = {}) {
     const minChars = parseMinChars(value);
     if (minChars === null) return { ok: false, message: "Invalid min chars. Use a non-negative integer." };
     settings.minChars = minChars;
-    await writeTtcSettings(settings, options);
     return { ok: true, settings, message: `Min chars set to ${minChars}.` };
   }
 
@@ -167,11 +88,14 @@ export async function updateTtcSetting(action, value, options = {}) {
     const model = parseModel(value);
     if (model === null) return { ok: false, message: "Invalid model. Use a model id with letters, numbers, dots, dashes, slashes, colons, or underscores." };
     settings.model = model;
-    await writeTtcSettings(settings, options);
     return { ok: true, settings, message: `Model set to ${model}.` };
   }
 
   return { ok: false, message: "Unknown settings action." };
+}
+
+export function updateTtcSetting(action, value, options) {
+  return updateSettingsFile((settings) => applySetting(settings, action, value), options);
 }
 
 function toast(api, input) {
@@ -179,7 +103,7 @@ function toast(api, input) {
 }
 
 function renderAlert(api, dialog, title, message) {
-  dialog.replace(() => api.ui.DialogAlert({
+  return dialog.replace(() => api.ui.DialogAlert({
     title,
     message,
     onConfirm: () => openTtcSettingsMenu(api, dialog)
@@ -197,21 +121,21 @@ async function saveAndReturn(api, dialog, action, value) {
     await openTtcSettingsMenu(api, dialog);
     return;
   }
-  renderAlert(api, dialog, "Invalid Setting", result.message);
+  return renderAlert(api, dialog, "Invalid Setting", result.message);
 }
 
 function promptValue(api, dialog, { title, placeholder, value, action }) {
-  dialog.replace(() => api.ui.DialogPrompt({
+  return dialog.replace(() => api.ui.DialogPrompt({
     title,
     placeholder,
     value,
-    onConfirm: (nextValue) => void saveAndReturn(api, dialog, action, nextValue),
+    onConfirm: (nextValue) => saveAndReturn(api, dialog, action, nextValue),
     onCancel: () => openTtcSettingsMenu(api, dialog)
   }));
 }
 
 function selectLevel(api, dialog, current) {
-  dialog.replace(() => api.ui.DialogSelect({
+  return dialog.replace(() => api.ui.DialogSelect({
     title: "Compression Level",
     current,
     options: Object.entries(COMPRESSION_LEVELS).map(([level, aggressiveness]) => ({
@@ -219,18 +143,17 @@ function selectLevel(api, dialog, current) {
       value: level,
       description: `Aggressiveness ${aggressiveness}`
     })),
-    onSelect: (option) => void saveAndReturn(api, dialog, "set-level", option.value)
+    onSelect: (option) => saveAndReturn(api, dialog, "set-level", option.value)
   }));
 }
 
 function selectModel(api, dialog, currentValue) {
-  const knownIDs = KNOWN_MODELS.map((model) => model.id);
   const options = KNOWN_MODELS.map((model) => ({
     title: model.label,
     value: model.id,
     description: model.description
   }));
-  const isCustom = currentValue && !knownIDs.includes(currentValue);
+  const isCustom = currentValue && !KNOWN_MODELS.some((model) => model.id === currentValue);
   if (isCustom) {
     options.push({
       title: `Custom: ${currentValue}`,
@@ -240,33 +163,32 @@ function selectModel(api, dialog, currentValue) {
   }
   options.push({
     title: "Enter custom model id",
-    value: "__custom__",
+    value: "",
     description: "Specify a model id (e.g. an enterprise fine-tune)"
   });
 
-  dialog.replace(() => api.ui.DialogSelect({
+  return dialog.replace(() => api.ui.DialogSelect({
     title: "Compression Model",
     current: currentValue,
     options,
     onSelect: (option) => {
-      if (option.value === "__custom__") {
-        promptValue(api, dialog, {
+      if (option.value === "") {
+        return promptValue(api, dialog, {
           title: "Custom Model",
-          placeholder: "bear-1.2",
+          placeholder: "custom-model-id",
           value: currentValue,
           action: "set-model"
         });
-        return;
       }
-      void saveAndReturn(api, dialog, "set-model", option.value);
+      return saveAndReturn(api, dialog, "set-model", option.value);
     }
   }));
 }
 
 function promptLogin(api, dialog) {
-  dialog.replace(() => api.ui.DialogAlert({
+  return dialog.replace(() => api.ui.DialogAlert({
     title: "Add TTC API Key",
-    message: "Use `opencode auth login` and choose opencode-ttc-plugin, or run `opencode-ttc-plugin login` in a terminal. The TUI does not accept API keys because plain dialogs can display secrets.",
+    message: api.loginMessage ?? "Use `opencode auth login` and choose opencode-ttc-plugin, or run `opencode-ttc-plugin login` in a terminal. The TUI does not accept API keys because plain dialogs can display secrets.",
     onConfirm: () => openTtcSettingsMenu(api, dialog)
   }));
 }
@@ -277,22 +199,21 @@ const LOGOUT_FAILURE_MESSAGES = {
   auth_store_read_failed: "Could not read the opencode auth store.",
   auth_store_write_failed: "Could not write the opencode auth store."
 };
-async function confirmLogout(api, dialog) {
-  dialog.replace(() => api.ui.DialogConfirm({
-    title: "Remove TTC API Key",
-    message: "Remove the TTC API key from the opencode auth store?",
+function confirmLogout(api, dialog) {
+  return dialog.replace(() => api.ui.DialogConfirm({
+    title: "Remove Saved TTC API Key",
+    message: "Remove the TTC entry from auth.json? A TTC_API_KEY override still applies until it is cleared.",
     onConfirm: async () => {
       const result = await removeAuthEntry();
       if (!result.ok) {
         const message = LOGOUT_FAILURE_MESSAGES[result.reason] ?? `Logout failed: ${result.reason}.`;
         toast(api, { variant: "error", message, duration: 5000 });
-        renderAlert(api, dialog, "Logout Failed", message);
-        return;
+        return renderAlert(api, dialog, "Logout Failed", message);
       }
       toast(api, {
         variant: result.removedAny ? "success" : "info",
         message: result.removedAny
-          ? "TTC API key removed. Restart opencode to fully clear active sessions."
+          ? "Saved TTC API key removed from auth.json."
           : "No TTC auth entry was present.",
         duration: 4500
       });
@@ -303,9 +224,9 @@ async function confirmLogout(api, dialog) {
 }
 
 function confirmReset(api, dialog) {
-  dialog.replace(() => api.ui.DialogConfirm({
+  return dialog.replace(() => api.ui.DialogConfirm({
     title: "Reset Token Compression Settings",
-    message: "Remove the plugin config file and return to defaults?",
+    message: "Reset the plugin settings? Compression is enabled by default.",
     onConfirm: async () => {
       const configPath = await resetTtcSettings();
       toast(api, {
@@ -322,14 +243,18 @@ function confirmReset(api, dialog) {
 export async function openTtcSettingsMenu(api, dialog = api.ui?.dialog) {
   if (!api?.ui || !dialog?.replace) return;
 
-  const settings = await readTtcSettings();
+  const { settings, invalid } = await readPluginSettings();
   const storeAuth = await hasAuthEntry({ env: {} });
-  const view = buildSettingsView(settings);
+  const view = buildSettingsView(settings, process.env);
+  const { sources } = resolveBehaviorConfig({ settings, invalid });
+  const envDisabled = /^(?:false|0)$/i.test(process.env.TTC_ENABLED?.trim() ?? "");
+  const offReason = invalid ? "Repair the settings file or reset config" : envDisabled ? "Disabled by TTC_ENABLED" : "";
+  const aggressivenessOverride = resolveCompressionConfig({ settings }).source === "env";
   const authOption = storeAuth.hasKey
     ? {
         title: "Remove API key",
         value: "ttc-logout",
-        description: "Revoke saved key"
+        description: "Delete the saved key from auth.json"
       }
     : {
         title: "Add API key",
@@ -338,29 +263,31 @@ export async function openTtcSettingsMenu(api, dialog = api.ui?.dialog) {
       };
   const options = [
     {
-      title: `${view.enabled ? "Disable" : "Enable"} compression`,
+      title: offReason ? "Compression disabled" : `${view.enabled ? "Disable" : "Enable"} compression`,
       value: "toggle-enabled",
-      description: `Currently ${view.enabled ? "enabled" : "disabled"}`
+      description: offReason || `Currently ${view.enabled ? "enabled" : "disabled"}`,
+      disabled: Boolean(offReason)
     },
     {
       title: "Compression level",
       value: "set-level",
-      description: view.compressionLevel === "custom" ? "Custom aggressiveness" : view.compressionLevel
+      description: aggressivenessOverride ? "Overridden by TTC_AGGRESSIVENESS"
+        : view.compressionLevel === "custom" ? "Custom aggressiveness" : view.compressionLevel
     },
     {
       title: "Custom aggressiveness",
       value: "set-aggressiveness",
-      description: String(view.aggressiveness)
+      description: aggressivenessOverride ? `${view.aggressiveness} (TTC_AGGRESSIVENESS)` : String(view.aggressiveness)
     },
     {
       title: "Min chars",
       value: "set-min-chars",
-      description: String(view.minChars)
+      description: sources.minChars === "env" ? `${view.minChars} (TTC_MIN_CHARS)` : String(view.minChars)
     },
     {
       title: "Model",
       value: "set-model",
-      description: view.model
+      description: sources.model === "env" ? `${view.model} (TTC_MODEL)` : view.model
     },
     authOption,
     {
@@ -371,58 +298,51 @@ export async function openTtcSettingsMenu(api, dialog = api.ui?.dialog) {
   ];
 
   dialog.setSize?.("medium");
-  dialog.replace(() => api.ui.DialogSelect({
+  return dialog.replace(() => api.ui.DialogSelect({
     title: "Token Compression Settings",
     options,
     onSelect: (option) => {
       if (option.value === "toggle-enabled") {
-        void saveAndReturn(api, dialog, "toggle-enabled");
+        if (!offReason) return saveAndReturn(api, dialog, "toggle-enabled", !view.enabled);
         return;
       }
       if (option.value === "set-level") {
-        selectLevel(api, dialog, normalizeCompressionLevel(settings.compressionLevel));
-        return;
+        return selectLevel(api, dialog, normalizeCompressionLevel(settings.compressionLevel));
       }
       if (option.value === "set-aggressiveness") {
-        promptValue(api, dialog, {
+        return promptValue(api, dialog, {
           title: "Custom Aggressiveness",
           placeholder: "0.1",
           value: String(view.aggressiveness),
           action: "set-aggressiveness"
         });
-        return;
       }
       if (option.value === "set-min-chars") {
-        promptValue(api, dialog, {
+        return promptValue(api, dialog, {
           title: "Min Chars",
           placeholder: "400",
           value: String(view.minChars),
           action: "set-min-chars"
         });
-        return;
       }
       if (option.value === "set-model") {
-        selectModel(api, dialog, view.model);
-        return;
+        return selectModel(api, dialog, view.model);
       }
       if (option.value === "ttc-login") {
-        promptLogin(api, dialog);
-        return;
+        return promptLogin(api, dialog);
       }
       if (option.value === "ttc-logout") {
-        confirmLogout(api, dialog);
-        return;
+        return confirmLogout(api, dialog);
       }
       if (option.value === "reset-config") {
-        confirmReset(api, dialog);
+        return confirmReset(api, dialog);
       }
     }
   }));
 }
 
-export function registerTtcSettingsCommand(api) {
-  if (!api.command?.register) return () => {};
-  return api.command.register(() => [
+function settingsCommands(api) {
+  return [
     {
       title: TTC_SETTINGS_COMMAND_TITLE,
       value: TTC_SETTINGS_COMMAND_VALUE,
@@ -432,7 +352,7 @@ export function registerTtcSettingsCommand(api) {
         name: "token-compression",
         aliases: ["ttc"]
       },
-      onSelect: (dialog) => void openTtcSettingsMenu(api, dialog ?? api.ui?.dialog)
+      onSelect: (dialog) => openTtcSettingsMenu(api, dialog ?? api.ui?.dialog)
     },
     {
       title: TTC_LOGIN_COMMAND_TITLE,
@@ -442,17 +362,69 @@ export function registerTtcSettingsCommand(api) {
       slash: {
         name: "ttc-login"
       },
-      onSelect: (dialog) => void promptLogin(api, dialog ?? api.ui?.dialog)
+      onSelect: (dialog) => promptLogin(api, dialog ?? api.ui?.dialog)
     },
     {
       title: TTC_LOGOUT_COMMAND_TITLE,
       value: TTC_LOGOUT_COMMAND_VALUE,
-      description: "Remove the TTC API key from the opencode auth store",
+      description: "Remove the saved TTC API key from auth.json",
       category: "Token Compression",
       slash: {
         name: "ttc-logout"
       },
-      onSelect: (dialog) => void confirmLogout(api, dialog ?? api.ui?.dialog)
+      onSelect: (dialog) => confirmLogout(api, dialog ?? api.ui?.dialog)
     }
-  ]);
+  ];
+}
+
+export function registerTtcSettingsCommand(api) {
+  if (!api.command?.register) return () => {};
+  return api.command.register(() => settingsCommands(api));
+}
+
+export function registerV2TtcSettingsCommands(context) {
+  const nativeDialog = context.ui.dialog;
+  const dialog = { replace: (render) => render() };
+  const api = {
+    loginMessage: "Run `node scripts/cli.mjs login` from the plugin checkout or `opencode-ttc-plugin login` if installed. You can also set TTC_API_KEY in the OpenCode server environment.",
+    ui: {
+      dialog,
+      toast: (input) => context.ui.toast.show(input),
+      DialogAlert({ title, message }) {
+        return nativeDialog.alert({ title, message });
+      },
+      async DialogConfirm({ onConfirm, onCancel, ...input }) {
+        const confirmed = await nativeDialog.confirm(input);
+        if (confirmed === true) return onConfirm?.();
+        if (confirmed === false) return onCancel?.();
+      },
+      async DialogPrompt({ title, placeholder, value, onConfirm }) {
+        const answer = await nativeDialog.prompt({ title, placeholder, value });
+        if (answer !== undefined) return onConfirm?.(answer);
+      },
+      async DialogSelect({ onSelect, ...input }) {
+        const value = await nativeDialog.select(input);
+        const selected = input.options.find((option) => option.value === value);
+        if (selected) return onSelect(selected);
+      }
+    }
+  };
+  context.keymap.layer(() => ({
+    mode: "global",
+    commands: settingsCommands(api).map(({ value, title, description, category, slash, onSelect }) => ({
+      id: value,
+      title,
+      description,
+      group: category,
+      slash,
+      palette: true,
+      async run() {
+        try {
+          await onSelect(dialog);
+        } catch {
+          api.ui.toast({ variant: "error", message: "Could not open or update TTC settings." });
+        }
+      }
+    }))
+  }));
 }

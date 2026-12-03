@@ -33,7 +33,7 @@ This project is an OpenCode plugin and CLI installer helper. Reports should focu
 
 ## Network Behavior
 
-Socket.dev reports this package as using network access. That is expected: the server plugin sends eligible prompt text to The Token Company compression API.
+Socket reports network access, environment-variable access, and URL strings on the published package. The plugin sends eligible prompt text to TTC and reads configuration and the optional `TTC_API_KEY` from the environment.
 
 The network boundary is intentionally narrow:
 
@@ -41,4 +41,7 @@ The network boundary is intentionally narrow:
 - Custom `TTC_BASE_URL` values are validated and rejected unless they resolve to the pinned TTC host.
 - Fetch redirects are rejected with `redirect: "error"`.
 - Request payloads are fail-open: if TTC is unavailable, the original prompt text continues unchanged.
+- Either a saved disable or a server environment disable stops TTC requests. Unreadable or invalid settings also keep prompts in OpenCode until the settings are repaired or reset.
 - Sidebar state never stores prompt text, compressed output, request bodies, or API keys.
+
+The plugin uses OpenCode's bundled Solid and OpenTUI runtime. The npm package declares no third-party dependencies. Update OpenCode to receive security fixes for the host runtime.

@@ -5,7 +5,8 @@ import { join } from "node:path";
 import {
   AUTH_PROVIDER_ID,
   LEGACY_AUTH_PROVIDER_IDS,
-  getAuthStorePath as getSharedAuthStorePath
+  getAuthStorePath as getSharedAuthStorePath,
+  hasAuthEntry
 } from "../lib/auth-store.js";
 
 export { AUTH_PROVIDER_ID };
@@ -40,31 +41,14 @@ export function getAuthStorePath(env = process.env) {
 
 export async function loadAuthStatus(options = {}) {
   const env = options.env ?? process.env;
-  const envKey = String(env.TTC_API_KEY ?? "").trim();
-  if (envKey) {
-    return { hasKey: true, providerID: "env", authPath: "" };
-  }
-
-  const readFileImpl = options.readFileImpl ?? readFile;
   const authPath = options.authFilePath ?? getSharedAuthStorePath(env);
-  try {
-    const content = await readFileImpl(authPath, "utf8");
-    const trimmed = String(content ?? "").trim();
-    if (!trimmed) return { hasKey: false, providerID: null, authPath };
-    const parsed = JSON.parse(trimmed);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return { hasKey: false, providerID: null, authPath };
-    }
-    for (const candidateID of SHARED_AUTH_PROVIDER_IDS) {
-      const auth = parsed[candidateID];
-      if (auth && auth.type === "api" && String(auth.key ?? "").trim()) {
-        return { hasKey: true, providerID: candidateID, authPath };
-      }
-    }
-    return { hasKey: false, providerID: null, authPath };
-  } catch {
-    return { hasKey: false, providerID: null, authPath };
-  }
+  const status = await hasAuthEntry({
+    env,
+    authFilePath: authPath,
+    readFileImpl: options.readFileImpl,
+    lstatImpl: options.lstatImpl
+  });
+  return { ...status, authPath: status.providerID === "env" ? "" : authPath };
 }
 
 export async function loadSidebarState(sessionID, options = {}) {
@@ -76,6 +60,10 @@ export async function loadSidebarState(sessionID, options = {}) {
     const parsed = JSON.parse(content);
     if (!parsed || typeof parsed !== "object") return null;
     if (parsed.schemaVersion !== 1) return null;
+    for (const metrics of [parsed.session, parsed.lastMessage]) {
+      if (!Number.isFinite(metrics?.charsBefore) || !Number.isFinite(metrics?.charsAfter)) return null;
+    }
+    if (parsed.config?.model != null && typeof parsed.config.model !== "string") return null;
     return parsed;
   } catch {
     return null;
@@ -179,7 +167,7 @@ export function statusText(state) {
     case "missing_auth":
       return "missing TTC auth";
     case "disabled":
-      return "disabled";
+      return state.config?.settingsInvalid ? "disabled: invalid settings file" : "disabled";
     default:
       return "waiting for metrics";
   }

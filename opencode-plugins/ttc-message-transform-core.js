@@ -2,6 +2,8 @@ import TtcMessageTransformPlugin from "./ttc-message-transform.js";
 
 const testApi = TtcMessageTransformPlugin._test ?? {};
 
+export const { COMPRESSION_LEVELS, normalizeCompressionLevel, readPluginSettings, parseModel } = testApi;
+
 export function buildTtcPluginConfig(...args) {
   return testApi.buildTtcPluginConfig(...args);
 }

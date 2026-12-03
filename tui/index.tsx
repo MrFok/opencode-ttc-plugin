@@ -1,6 +1,7 @@
 /** @jsxImportSource @opentui/solid */
 import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js";
-import type { TuiPlugin, TuiPluginApi, TuiTheme } from "@opencode-ai/plugin/tui";
+import type { TuiPlugin } from "@opencode-ai/plugin/tui";
+import type { Context } from "@opencode/plugin/tui/context";
 import {
   emptySidebarStateText,
   formatMetricValue,
@@ -11,22 +12,27 @@ import {
   shouldRenderSidebarState,
   statusText
 } from "./sidebar-state.js";
-import { registerTtcSettingsCommand } from "./settings.js";
+import { registerTtcSettingsCommand, registerV2TtcSettingsCommands } from "./settings.js";
 
 type SidebarState = Awaited<ReturnType<typeof loadSidebarState>>;
 type AuthStatus = Awaited<ReturnType<typeof loadAuthStatus>>;
 
 function SidebarContent(props: {
-  api: TuiPluginApi;
   sessionID: string;
-  theme: TuiTheme;
+  colors: () => Parameters<typeof getStatusDotColor>[1] & {
+    text: Context["theme"]["text"]["base"];
+    textMuted: Context["theme"]["text"]["muted"];
+  };
+  messageCount: () => number;
+  subscribe: (refresh: () => void) => () => void;
+  separateServer?: boolean;
 }) {
   const [state, setState] = createSignal<SidebarState>(null);
   const [loadedSessionID, setLoadedSessionID] = createSignal("");
   const [loadingSessionID, setLoadingSessionID] = createSignal("");
   const [authStatus, setAuthStatus] = createSignal<AuthStatus>({ hasKey: false, providerID: null, authPath: "" });
   const [refreshCount, setRefreshCount] = createSignal(0);
-  const theme = () => props.theme.current;
+  const theme = props.colors;
 
   const refresh = async (sessionID = props.sessionID) => {
     setLoadingSessionID(sessionID);
@@ -48,51 +54,47 @@ function SidebarContent(props: {
     void refresh(sessionID);
   });
 
-  const triggerRefresh = (event: { properties?: Record<string, unknown> }) => {
-    const eventSessionID = event.properties?.sessionID;
-    if (typeof eventSessionID === "string" && eventSessionID !== props.sessionID) return;
-    setRefreshCount((count) => count + 1);
-  };
-
-  const unsubscribeMessageUpdated = props.api.event.on("message.updated", triggerRefresh);
-  const unsubscribeSessionStatus = props.api.event.on("session.status", triggerRefresh);
+  const unsubscribe = props.subscribe(() => setRefreshCount((count) => count + 1));
   const poll = setInterval(() => setRefreshCount((count) => count + 1), 2000);
 
   onCleanup(() => {
     clearInterval(poll);
-    unsubscribeMessageUpdated();
-    unsubscribeSessionStatus();
+    unsubscribe();
   });
 
-  const sessionMessageCount = createMemo(() => props.api.state.session.messages(props.sessionID)?.length ?? 0);
+  const sessionState = createMemo(() =>
+    shouldRenderSidebarState(state(), loadedSessionID(), props.sessionID) ? state() : null
+  );
 
-  const hasAuth = createMemo(() => authStatus().hasKey);
-
-  const visibleState = createMemo(() => {
-    if (!hasAuth()) {
-      return null; // hide any stale compressed/skipped state once logged out
-    }
-    return shouldRenderSidebarState(state(), loadedSessionID(), props.sessionID) ? state() : null;
+  const usesCachedServerStatus = createMemo(() => {
+    const config = sessionState()?.config;
+    return !authStatus().hasKey && Boolean(props.separateServer && config?.authSource === "env" && config.hasApiKey);
   });
+
+  const hasAuth = createMemo(() => authStatus().hasKey || usesCachedServerStatus());
+  const visibleState = createMemo(() => hasAuth() ? sessionState() : null);
 
   const isLoadingCurrentSession = createMemo(() => loadingSessionID() === props.sessionID && !visibleState());
 
   const effectiveStatus = createMemo(() => {
+    if (sessionState()?.config?.settingsInvalid) return "disabled";
     if (!hasAuth()) {
       return "missing_auth";
     }
     const current = visibleState();
-    if (current?.status === "missing_auth" && hasAuth()) {
+    if (!props.separateServer && current?.status === "missing_auth") {
       return "waiting";
     }
     return current?.status;
   });
 
   const dotColor = createMemo(() => {
+    if (usesCachedServerStatus()) return theme().textMuted;
     return getStatusDotColor(effectiveStatus(), theme());
   });
 
   const statusLine = createMemo(() => {
+    if (sessionState()?.config?.settingsInvalid) return "disabled: invalid settings file";
     const current = visibleState();
     if (!current) {
       if (!hasAuth()) {
@@ -100,8 +102,11 @@ function SidebarContent(props: {
       }
       return emptySidebarStateText({
         loading: isLoadingCurrentSession(),
-        messageCount: sessionMessageCount()
+        messageCount: props.messageCount()
       });
+    }
+    if (usesCachedServerStatus() || (props.separateServer && current.status === "missing_auth")) {
+      return `Last run: ${statusText(current)}`;
     }
     if (effectiveStatus() === "waiting") {
       return "authenticated — send a message to start compressing";
@@ -147,7 +152,20 @@ const tui: TuiPlugin = async (api) => {
     order: 350,
     slots: {
       sidebar_content: (_ctx, props) => (
-        <SidebarContent api={api} sessionID={props.session_id} theme={api.theme} />
+        <SidebarContent
+          sessionID={props.session_id}
+          colors={() => api.theme.current}
+          messageCount={() => api.state.session.messages(props.session_id)?.length ?? 0}
+          subscribe={(refresh) => {
+            const onEvent = (event: { properties?: Record<string, unknown> }) => {
+              const sessionID = event.properties?.sessionID;
+              if (typeof sessionID !== "string" || sessionID === props.session_id) refresh();
+            };
+            const offMessage = api.event.on("message.updated", onEvent);
+            const offStatus = api.event.on("session.status", onEvent);
+            return () => { offMessage(); offStatus(); };
+          }}
+        />
       )
     }
   });
@@ -155,5 +173,27 @@ const tui: TuiPlugin = async (api) => {
 
 export default {
   id: "opencode-ttc-plugin",
-  tui
+  tui,
+  setup(context: Context) {
+    registerV2TtcSettingsCommands(context);
+    context.ui.slot({
+      append: "sidebar.content",
+      render: (props) => (
+        <SidebarContent
+          sessionID={props.sessionID}
+          separateServer
+          colors={() => ({
+            text: context.theme.text.base,
+            textMuted: context.theme.text.muted,
+            success: context.theme.text.feedback.success.base,
+            error: context.theme.text.feedback.error.base
+          })}
+          messageCount={() => context.data.session.message.list(props.sessionID).length}
+          subscribe={(refresh) => context.data.on("session.status", (event) => {
+            if (event.data.sessionID === props.sessionID) refresh();
+          })}
+        />
+      )
+    });
+  }
 };

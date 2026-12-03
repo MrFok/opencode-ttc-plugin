@@ -1,6 +1,6 @@
 {
   "name": "@drfok/opencode-ttc-plugin",
-  "version": "0.1.5",
+  "version": "0.2.0",
   "private": false,
   "type": "module",
   "description": "OpenCode plugin that allows input compression via The Token Company API",
@@ -19,7 +19,7 @@
   },
   "exports": {
     ".": "./opencode-plugins/ttc-message-transform.js",
-    "./server": "./opencode-plugins/ttc-message-transform.js",
+    "./server": "./opencode-plugins/server.js",
     "./tui": "./tui/index.tsx",
     "./tui-settings": "./tui/settings.js",
     "./tui-state": "./tui/sidebar-state.js",
@@ -32,8 +32,11 @@
   ],
   "files": [
     "opencode-plugins/ttc-message-transform.js",
+    "opencode-plugins/server.js",
     "opencode-plugins/ttc-message-transform-core.js",
     "lib/auth-store.js",
+    "lib/models.js",
+    "lib/settings-store.js",
     "tui/index.tsx",
     "tui/settings.js",
     "tui/sidebar-state.js",
@@ -45,14 +48,6 @@
   ],
   "engines": {
     "node": ">=20"
-  },
-  "peerDependencies": {
-    "@opencode-ai/plugin": ">=1.4.0"
-  },
-  "dependencies": {
-    "@opentui/core": "0.2.8",
-    "@opentui/solid": "0.2.8",
-    "solid-js": "1.9.12"
   },
   "main": "opencode-plugins/ttc-message-transform.js",
   "repository": {

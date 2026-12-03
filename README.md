@@ -13,91 +13,43 @@ The sidebar reads redacted per-session metrics from local state. It never stores
 
 ## Requirements
 
-- OpenCode 1.4.0 or newer (uses the `@opencode-ai/plugin` peer dep)
+- OpenCode 2.4.3 for the v2 server and TUI plugin. OpenCode v1 also has a legacy server entrypoint.
 - Node.js 20 or newer
 - A TTC API key from <https://thetokencompany.com/>
 
 ## 1) Setup
 
-### Option A: Agent-assisted
+### OpenCode v2 from this checkout
 
-Paste this into your coding agent:
+Published `0.1.5` targets OpenCode v1. For v2, append this checkout's absolute path to `plugins` in `opencode.json`.
 
-```text
-Install @drfok/opencode-ttc-plugin by following: https://raw.githubusercontent.com/MrFok/opencode-ttc-plugin/main/README.md
+```json
+{
+  "plugins": ["/absolute/path/to/opencode-ttc-plugin"]
+}
 ```
 
-### Option B: Manual
+From the checkout, set up or verify your credential.
 
-1. Install and register the plugin:
+```bash
+node scripts/cli.mjs login
+node scripts/cli.mjs doctor --verbose
+```
 
-   ```bash
-   npm install -g @drfok/opencode-ttc-plugin
-   opencode plugin @drfok/opencode-ttc-plugin --global
-   ```
+The server reads TTC entries already saved in `auth.json`. You can also set `TTC_API_KEY` in the server's environment. The TUI and server need access to the same config, data, and state directories for settings and the sidebar to work together. A key supplied only to the server appears in the sidebar as a last-run status after OpenCode processes a request.
 
-   On older OpenCode builds that don't support package plugin targets, fall back to the file installer:
+### Published package for OpenCode v1
 
-   ```bash
-   opencode-ttc-plugin install
-   ```
+```bash
+opencode plugin @drfok/opencode-ttc-plugin@0.1.5 --global
+npm install -g @drfok/opencode-ttc-plugin@0.1.5
+opencode-ttc-plugin login
+opencode-ttc-plugin doctor --verbose
+```
 
-2. Set your TTC API key. Pick whichever path fits:
+On v1, you can also use `opencode auth login` and select `opencode-ttc-plugin`. If your v1 build requires a standalone server file, run `opencode-ttc-plugin install` after installing the CLI helper.
 
-   ```bash
-   # Plugin-managed (writes to the opencode auth store, mode 0o600)
-   opencode-ttc-plugin login                                                   # interactive TTY prompt, echo off
-   printf '%s' "$TTC_API_KEY" | opencode-ttc-plugin login --stdin              # non-interactive / CI
-
-    # Inside opencode (TUI slash commands)
-    /ttc-login                                                                  # shows safe login instructions
-    /ttc-logout                                                                 # removes a saved key
-
-    # Through opencode's native auth flow (single place to enter the key)
-    opencode auth login                                                         # then pick provider: opencode-ttc-plugin
-    ```
-
-    > **Only one prompt.** Use `opencode auth login` (choose the TTC provider) or the direct CLI. `/ttc-login` does not collect the secret in the TUI because the available prompt dialog displays plain text.
-    >
-    > **No `--key <value>` flag.** Passing a secret on the command line leaks it via `ps aux` and shell history. Use `--stdin` or the TTY prompt.
-
-3. Verify:
-
-   ```bash
-   opencode-ttc-plugin doctor --verbose
-   ```
-
-4. Restart OpenCode. In a session, the sidebar should show `Token Compression` with the live status dot. Once a key is present it reads `authenticated — send a message to start compressing`; you don't have to send a message first to clear stale `missing auth` state.
-
-### For LLMs installing this on behalf of a user
-
-<details>
-<summary>Expand for the agent-readable install script</summary>
-
-1. Install the package with npm:
-
-   ```bash
-   npm install -g @drfok/opencode-ttc-plugin
-   ```
-
-2. Place the plugin file into `~/.config/opencode/plugins`:
-
-   ```bash
-   opencode-ttc-plugin install
-   ```
-
- 3. Tell the user to set their TTC API key with one of:
-    - `printf '%s' "$KEY" | opencode-ttc-plugin login --stdin` (CLI, recommended for scripts)
-    - `opencode-ttc-plugin login` (CLI interactive prompt, echo off)
-    - `opencode auth login` then choose provider `opencode-ttc-plugin`
-
-4. Tell the user to get a key from <https://thetokencompany.com/> if they don't have one.
-
-5. Verify with `opencode-ttc-plugin doctor --verbose`.
-
-6. Tell the user to restart OpenCode and watch the sidebar when they start a session.
-
-</details>
+For non-interactive login, pipe the key into the appropriate `login --stdin` command. Use the masked TTY login or stdin to keep the key out of shell history and process arguments.
 
 ## 2) Sidebar
 
@@ -119,8 +71,9 @@ The `Token Compression` row in the opencode sidebar shows live per-session state
 | `skipped: code fence, below threshold` | Last message had parts that were intentionally not compressed, with reason counts |
 | `fallback: request failed open` | TTC API errored; original text was passed through unchanged |
 | `no reduction` | TTC returned output that wasn't smaller than the input; original used |
-| `missing TTC auth` | No API key found — run `opencode-ttc-plugin login` or `opencode auth login` (choose provider `opencode-ttc-plugin`) |
-| `disabled` | `enabled: false` in config |
+| `missing TTC auth` | No API key found. Follow the credential steps in [Setup](#1-setup). |
+| `disabled` | Compression is off through the settings file or `TTC_ENABLED` |
+| `disabled: invalid settings file` | The config could not be read or parsed. Repair it or explicitly reset it to resume compression. |
 | `waiting for metrics` | State file not written yet (e.g. brand-new session, no messages) |
 
 The sidebar shows the configured `model` next to the title. The model shown is exactly what gets sent to the TTC API — it cannot change on its own. If it ever looks wrong, see [Troubleshooting](#8-troubleshooting).
@@ -130,18 +83,18 @@ The sidebar shows the configured `model` next to the title. The model shown is e
 | Command | Action |
 | --- | --- |
 | `/ttc` | Open the Token Compression settings menu (enable/disable, level, aggressiveness, min chars, model, reset) |
-| `/ttc-login` | Show safe API-key login instructions (native auth flow or CLI) |
-| `/ttc-logout` | Remove the TTC API key (asks for confirmation) |
+| `/ttc-login` | Show safe API-key login instructions |
+| `/ttc-logout` | Remove the saved TTC entry from `auth.json` after confirmation |
 
-The `/ttc` menu shows one auth row: `Add API key` when no saved key exists, or `Remove API key` when a key is saved. `Add API key` opens the same safe instructions as `/ttc-login`; it does not render a visible secret input.
+The `/ttc` menu shows `Add API key` or `Remove API key` based on the saved entry in `auth.json`. `Add API key` opens the same safe instructions as `/ttc-login`. Removing the saved entry leaves any `TTC_API_KEY` override or OpenCode-managed credential in place.
 
-The model picker is curated from the TTC docs (`bear-2`, `bear-1.2`) plus a `custom model id` escape hatch for enterprise fine-tunes. See [Models](#6-models).
+The model picker lists verified TTC compression models and accepts custom IDs for enterprise fine-tunes. See [Models](#6-models).
 
 ## 4) CLI reference
 
 ```bash
-opencode-ttc-plugin install                         # place plugin file in ~/.config/opencode/plugins
-opencode-ttc-plugin uninstall                       # remove the installed plugin file
+opencode-ttc-plugin install                         # install the legacy v1 standalone server file
+opencode-ttc-plugin uninstall                       # remove the legacy v1 standalone server file
 opencode-ttc-plugin doctor                          # setup/auth checks
 opencode-ttc-plugin doctor --verbose                # show effective config sources + known models + sidebar state path
 opencode-ttc-plugin login                           # interactive TTY prompt (echo off), writes key with mode 0o600
@@ -157,6 +110,10 @@ opencode-ttc-plugin config reset                    # remove plugin config file
 ## 5) Configuration
 
 All config is optional. Defaults work for most users.
+
+`enabled: false` in the settings file or `TTC_ENABLED=false` in the server environment stops compression on subsequent requests. Either setting can turn it off. An unreadable or invalid settings file also stops compression while OpenCode continues with the original prompt. CLI and TUI edits preserve an invalid file so you can repair it or explicitly reset it. Resetting restores the enabled default.
+
+The settings menu labels environment overrides visible to the TUI. If the TUI and server have different environments, the server's environment controls requests.
 
 ### Aggressiveness
 
@@ -188,41 +145,40 @@ CLI config is the normal path; env vars are advanced overrides.
 | Setting | Default | What it does | CLI |
 | --- | --- | --- | --- |
 | `enabled` | `true` | Master on/off switch for the transform hook | `config set enabled true` |
-| `model` | `bear-1.2` | TTC model sent to `/v1/compress` (see [Models](#6-models)) | `config set model bear-1.2` |
+| `model` | `bear-2.5` | TTC model sent to `/v1/compress` (see [Models](#6-models)) | `config set model bear-1.2` |
 | `minChars` | `400` | Skip compression for text shorter than this | `config set min-chars 400` |
 | `timeoutMs` | `2000` | Per-request timeout | `config set timeout-ms 2000` |
 | `maxRetries` | `1` | Retry count for retryable TTC failures (429, 5xx) | `config set max-retries 1` |
 | `retryBackoffMs` | `100` | Backoff base between retries (linear) | `config set retry-backoff-ms 100` |
 | `useGzip` | `true` | gzip the request body to TTC | `config set use-gzip true` |
-| `compressSystem` | `false` | Also compress eligible `system` messages | `config set compress-system false` |
+| `compressSystem` | `false` | OpenCode v1 only. Also compress eligible `system` messages | `config set compress-system false` |
 | `compressHistory` | `false` | Also compress older `user` turns, not just the latest | `config set compress-history false` |
 | `debug` | `false` | Emit extra plugin debug logs | `config set debug false` |
 | `cacheMaxEntries` | `1000` | Max in-memory dedupe cache entries | `config set cache-max-entries 1000` |
-| `toastOnActive` | `false` | One activation toast per session (sidebar is primary UI) | `config set toast-on-active true` |
-| `toastOnIdleSummary` | `false` | Idle summary toast with savings stats | `config set toast-on-idle-summary true` |
+| `toastOnActive` | `false` | OpenCode v1 activation toast | `config set toast-on-active true` |
+| `toastOnIdleSummary` | `false` | OpenCode v1 idle summary toast | `config set toast-on-idle-summary true` |
 
-The only TTC API parameters this plugin sends are `model` and `compression_settings.aggressiveness`. Everything else is plugin-side control.
+The TTC request body contains the eligible text as `input`, the selected `model`, and `compression_settings.aggressiveness`.
 
 **Env overrides (optional):** `TTC_ENABLED`, `TTC_MODEL`, `TTC_MIN_CHARS`, `TTC_TIMEOUT_MS`, `TTC_MAX_RETRIES`, `TTC_RETRY_BACKOFF_MS`, `TTC_USE_GZIP`, `TTC_COMPRESS_SYSTEM`, `TTC_COMPRESS_HISTORY`, `TTC_DEBUG`, `TTC_CACHE_MAX_ENTRIES`, `TTC_TOAST_ON_ACTIVE`, `TTC_TOAST_ON_IDLE_SUMMARY`, `TTC_AGGRESSIVENESS`.
 
 ## 6) Models
 
-Per <https://thetokencompany.com/docs/compression>:
+| Model | Use |
+| --- | --- |
+| `bear-2.5` | Default general-purpose compression model |
+| `bear-2-meeting-2` | Meeting transcripts |
+| `bear-2` | General-purpose model recommended in [TTC's compression docs](https://thetokencompany.com/docs/compression) |
+| `bear-1.2` | Lower-latency compression |
 
-| Model | Status | Notes |
-| --- | --- | --- |
-| `bear-2` | **Recommended** | Most accurate compression. Best quality preservation. |
-| `bear-1.2` | Available | Faster compression. Lower latency per request. |
-
-This plugin's default is `bear-1.2` to preserve existing behavior. To switch: `/ttc` → `Model` → `bear-2 (Recommended)`, or `opencode-ttc-plugin config set model bear-2`.
-
-There is no TTC API endpoint for listing models at runtime, so the `/ttc` picker is curated from the docs above plus a `custom model id` escape hatch for enterprise fine-tunes.
+Select a model in `/ttc` → **Model**, or run `opencode-ttc-plugin config set model bear-2.5`. `/v1/compress` takes the base ID and a separate aggressiveness setting. Use the plugin's compression level or custom aggressiveness to adjust how much the model removes.
 
 ## 7) What gets compressed
 
 **Selection:**
 - By default, only the latest `user` turn is compressed (avoids re-compressing unchanged history every turn).
-- `compressSystem: true` adds eligible `system` messages.
+- On v2, the `context` hook compresses the user's own prompt text for the primary model request. Persisted prompts, attachments, synthetic turns, assembled system instructions, and separate requests such as compaction and title generation keep their original content.
+- On v1, `compressSystem: true` adds eligible `system` messages.
 - `compressHistory: true` adds older `user` turns.
 - `assistant` messages are never compressed.
 
@@ -254,7 +210,7 @@ The sidebar shows exactly what the plugin is configured to send. `bear-2.0` is *
 
 Run `opencode-ttc-plugin doctor --verbose` to see the effective `model` and its source. Reset with `opencode-ttc-plugin config reset`, then re-pick from the curated list via `/ttc`.
 
-**`opencode auth login` keeps asking for two keys**
+**OpenCode v1 `opencode auth login` keeps asking for two keys**
 That's expected — one is your LLM provider key (OpenAI/Anthropic/etc), the other is the TTC key. They're separate flows. Use `opencode-ttc-plugin login` (CLI) or `opencode auth login` → pick provider `opencode-ttc-plugin`. There is no separate custom prompt in the TUI.
 
 **Compression isn't firing**
@@ -273,7 +229,7 @@ The auth store is written with atomic temp+rename (no partial files) but is not 
 
 - **Egress pinned** to `https://api.thetokencompany.com/v1/compress`. Custom/invalid `TTC_BASE_URL` is ignored.
 - **Redirects rejected.** Fetch follows no redirects.
-- **Auth store writes are atomic.** Temp file + `rename(2)`, file mode `0o600`, directory mode `0o700`. A corrupt existing file is refused, never silently overwritten. A symlink at the target path is replaced, not followed, so a planted symlink can't exfiltrate the key.
+- **Auth store writes are atomic.** The CLI writes a temporary file with mode `0o600` and renames it into place. The directory uses mode `0o700`. The CLI refuses corrupt stores and symlinks at the store path.
 - **No key in argv.** `login` never accepts `--key <value>` (would leak via `ps aux` and shell history). Use the TTY prompt (echo off) or `--stdin`.
 - **XDG fallback.** A relative or non-absolute `XDG_DATA_HOME` is ignored and falls back to `$HOME/.local/share` to prevent the key being written to the working directory.
 - **Sidebar state is metadata only.** Written under `${XDG_STATE_HOME:-~/.local/state}/opencode/ttc-plugin` with hashed session filenames. Contains aggregate counts and token/character savings only — no prompts, compressed output, request bodies, or API keys.

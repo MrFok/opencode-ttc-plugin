@@ -238,6 +238,49 @@ test("uses cache for repeated session/message/part text", async () => {
   assert.equal(client.logs.some((log) => log.message === "ttc.plugin.response" && log.extra?.cache_hit === true), true);
 });
 
+test("cached no-reduction results retain their status and report no token savings", async (t) => {
+  const text = "This prompt will keep its original text.";
+  const cache = new Map();
+  const sessionStats = new Map();
+  const states = [];
+  const fetchImpl = t.mock.fn(async () => ({
+    ok: true,
+    json: async () => ({ output: `${text} Extra text.`, original_input_tokens: 20, output_tokens: 12 })
+  }));
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const output = createOutput(text);
+    await transformMessagesWithTtc({
+      output,
+      config: baseConfig,
+      cache,
+      sessionStats,
+      readSidebarStateImpl: async () => "{}",
+      writeSidebarStateImpl: async (state) => { states.push(buildSidebarState(state)); },
+      fetchImpl
+    });
+    assert.equal(output.messages[0].parts[0].text, text);
+  }
+
+  assert.equal(fetchImpl.mock.callCount(), 1);
+  assert.deepEqual(states.map((state) => state.status), ["no_reduction", "no_reduction"]);
+  assert.equal(states.at(-1).session.exactTokensSaved, 0);
+});
+
+test("blank TTC output falls back to the original and never enters the cache", async (t) => {
+  const text = "This original prompt must survive a blank response.";
+  const cache = new Map();
+  const fetchImpl = t.mock.fn(async () => new Response(JSON.stringify({ output: " \n\t " })));
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const output = createOutput(text);
+    const client = createClient();
+    await transformMessagesWithTtc({ output, client, config: baseConfig, cache, fetchImpl });
+    assert.equal(output.messages[0].parts[0].text, text);
+    assert.ok(client.logs.some((log) => log.extra?.reason_code === "ttc_bad_payload"));
+  }
+  assert.equal(fetchImpl.mock.callCount(), 2);
+});
+
 test("buildTtcPluginConfig parses env values", () => {
   const parsed = buildTtcPluginConfig({
     TTC_ENABLED: "true",
@@ -263,6 +306,7 @@ test("buildTtcPluginConfig parses env values", () => {
   assert.equal(parsed.baseUrl, "https://api.thetokencompany.com");
   assert.equal(parsed.baseUrlRejected, true);
   assert.equal(parsed.baseUrlRejectReason, "host_not_allowed");
+  assert.equal(parsed.model, "bear-1.2");
   assert.equal(parsed.minChars, 222);
   assert.equal(parsed.useGzip, false);
   assert.equal(parsed.compressSystem, true);
@@ -824,6 +868,9 @@ test("loadSidebarState returns null for malformed or missing state", async () =>
     readFileImpl: async () => "not-json"
   });
   assert.equal(malformed, null);
+  assert.equal(await loadSidebarState("incomplete-session", {
+    readFileImpl: async () => '{"schemaVersion":1,"status":"compressed"}'
+  }), null);
 });
 
 test("sidebar session switch helpers avoid rendering stale state as zeroed metrics", () => {
@@ -1183,7 +1230,7 @@ test("settings menu shows one compact auth row based on persisted auth state", a
     assert.equal(authRows.length, 1);
     assert.equal(authRows[0].value, "ttc-logout");
     assert.equal(authRows[0].title, "Remove API key");
-    assert.equal(authRows[0].description, "Revoke saved key");
+    assert.equal(authRows[0].description, "Delete the saved key from auth.json");
   } finally {
     if (originalEnv.XDG_DATA_HOME === undefined) delete process.env.XDG_DATA_HOME;
     else process.env.XDG_DATA_HOME = originalEnv.XDG_DATA_HOME;
@@ -1489,8 +1536,8 @@ test("loadAuthStatus and hasAuthEntry treat TTC_API_KEY env as valid auth source
   }
 });
 
-test("known TTC model list is grounded in current docs", () => {
+test("TTC model picker lists the verified compression endpoint IDs", () => {
   const ids = TUI_KNOWN_MODELS.map((model) => model.id);
-  assert.deepEqual(ids.sort(), ["bear-1.2", "bear-2"].sort());
+  assert.deepEqual(ids, ["bear-2.5", "bear-2-meeting-2", "bear-2", "bear-1.2"]);
   assert.equal(TUI_AUTH_PROVIDER_ID, "opencode-ttc-plugin");
 });
